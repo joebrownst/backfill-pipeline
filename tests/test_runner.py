@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from backfill_pipeline.retry import RetryPolicy
 from backfill_pipeline.runner import expand_partitions, run_backfill
 from backfill_pipeline.state import StateStore
 
@@ -42,6 +43,35 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual([r.status for r in results], ["committed", "failed"])
             self.assertFalse(store.is_committed("events", "2026-01-02"))
             self.assertEqual(store.status("events", "2026-01-02"), "failed")
+
+    def test_transient_failure_succeeds_on_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "marker"
+            state_path = Path(tmp) / "state.json"
+            # Fails on first attempt for the partition, succeeds on second.
+            command = (
+                f"if [ -f {marker} ]; then exit 0; else touch {marker}; exit 1; fi"
+            )
+            delays = []
+            results = run_backfill(
+                "events",
+                "2026-01-01",
+                "2026-01-01",
+                command,
+                StateStore(state_path),
+                retry=RetryPolicy(attempts=2, base_delay=0.25),
+                sleep=delays.append,
+            )
+            self.assertEqual([r.status for r in results], ["committed"])
+            self.assertEqual(delays, [0.25])
+            self.assertEqual(len(json.loads(state_path.read_text())), 1)
+
+    def test_retry_delay_caps_exponentially(self):
+        policy = RetryPolicy(attempts=5, base_delay=0.5, max_delay=1.0)
+        self.assertEqual(
+            [policy.delay_for(n) for n in range(1, 5)],
+            [0.5, 1.0, 1.0, 1.0],
+        )
 
 
 if __name__ == "__main__":
