@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import subprocess
+import time
 from dataclasses import dataclass
 from datetime import date, timedelta
 
+from .retry import RetryPolicy
 from .state import StateStore
 
 
 @dataclass(frozen=True)
 class PartitionResult:
     partition: str
-    status: str  # "committed", "skipped", "failed"
+    status: str  # "committed", "skipped", "failed", "pending"
     returncode: int = 0
 
 
@@ -58,13 +60,16 @@ def run_backfill(
     force: bool = False,
     continue_on_error: bool = False,
     dry_run: bool = False,
+    retry: RetryPolicy | None = None,
+    sleep=time.sleep,
 ) -> list[PartitionResult]:
     """Execute the command once per pending partition, checkpointing each result.
 
     `command` may contain `{partition}` and is run through the shell so callers can
     pass arguments naturally. A partition already committed in `store` is skipped
-    unless `force` is set.
+    unless `force` is set. Transient failures are retried according to `retry`.
     """
+    policy = retry or RetryPolicy(attempts=1)
     all_partitions = expand_partitions(start, end)
     results: list[PartitionResult] = []
     for partition in all_partitions:
@@ -75,14 +80,22 @@ def run_backfill(
             results.append(PartitionResult(partition, "pending"))
             continue
         rendered = command.replace("{partition}", partition)
-        proc = subprocess.run(rendered, shell=True, capture_output=True, text=True)
-        if proc.returncode == 0:
+        proc = None
+        for attempt in range(1, policy.attempts + 1):
+            proc = subprocess.run(rendered, shell=True, capture_output=True, text=True)
+            if proc.returncode == 0:
+                break
+            if attempt < policy.attempts:
+                sleep(policy.delay_for(attempt))
+        if proc is not None and proc.returncode == 0:
             store.mark(table, partition, "committed")
             results.append(PartitionResult(partition, "committed"))
         else:
-            detail = (proc.stderr or proc.stdout or "").strip()[-500:]
+            detail = (proc.stderr or proc.stdout or "").strip()[-500:] if proc else ""
             store.mark(table, partition, "failed", detail)
-            results.append(PartitionResult(partition, "failed", proc.returncode))
+            results.append(
+                PartitionResult(partition, "failed", proc.returncode if proc else 1)
+            )
             if not continue_on_error:
                 break
     return results
