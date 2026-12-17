@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 
+from .retry import RetryPolicy
 from .runner import expand_partitions, run_backfill
 from .state import StateStore
 
@@ -29,6 +30,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Keep going after a failed partition",
     )
     run.add_argument("--dry-run", action="store_true", help="Print the plan only")
+    run.add_argument(
+        "--retries",
+        type=int,
+        default=3,
+        help="Total attempts per partition before marking it failed (default: 3)",
+    )
+    run.add_argument(
+        "--retry-delay",
+        type=float,
+        default=0.5,
+        help="Base delay in seconds for exponential backoff (default: 0.5)",
+    )
 
     plan = sub.add_parser("plan", help="Show partitions that would run")
     plan.add_argument("--table", required=True)
@@ -61,6 +74,7 @@ def main(argv: list[str] | None = None) -> int:
         force=args.force,
         continue_on_error=args.continue_on_error,
         dry_run=args.dry_run,
+        retry=RetryPolicy(attempts=args.retries, base_delay=args.retry_delay),
     )
     failed = 0
     for result in results:
